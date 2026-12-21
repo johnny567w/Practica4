@@ -228,6 +228,24 @@ class CoordinadorMultiproceso:
             self.estado = EstadoEjecucion.CANCELANDO
             self._detener_despacho()
 
+    def cerrar(self, limite_s: float = 10.0) -> ResumenEjecucion:
+        """Cancela y espera el cierre ordenado de los trabajadores.
+
+        Se usa al cerrar la aplicación. Si en ``limite_s`` segundos los
+        trabajadores no confirmaron su salida, se finaliza igualmente: ``join()``
+        con tiempo límite y, solo como último recurso, ``terminate()``.
+        """
+        if self.estado is EstadoEjecucion.PREPARADA or self.estado.es_final:
+            return self.resumen()
+        self.cancelar()
+        limite = time.perf_counter() + limite_s
+        while not self.sondear(espera=0.05):
+            if time.perf_counter() > limite:
+                self._errores.append("Cierre: los trabajadores no confirmaron su salida a tiempo.")
+                self._finalizar()
+                break
+        return self.resumen()
+
     def ejecutar(self, espera: float = 0.05) -> ResumenEjecucion:
         """Ejecuta de principio a fin (modo consola / pruebas)."""
         self.iniciar()

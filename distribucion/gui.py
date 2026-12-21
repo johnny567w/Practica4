@@ -20,10 +20,12 @@ from .configuracion import (ConfiguracionCaso, ErrorConfiguracion, ParametrosEje
                             cargar_configuracion)
 from .ejecucion import EstadoEjecucion, ResumenEjecucion
 from .indicadores import SIN_DATOS
+from .multiproceso import CoordinadorMultiproceso
 from .secuencial import EjecutorSecuencial
 
-INTERVALO_MS = 50          # cada cuánto se refresca el progreso
+INTERVALO_MS = 50          # cada cuánto se refresca el progreso (ambos modos)
 DIAS_POR_PASO = 50         # granularidad del modo secuencial dentro de un intervalo
+LIMITE_CIERRE_S = 10.0     # espera máxima de los trabajadores al cerrar la ventana
 
 
 # --------------------------------------------------------------------------
@@ -117,11 +119,14 @@ class PanelProgreso(ttk.LabelFrame):
         self.columnconfigure(0, weight=1)
 
     def mostrar(self, estado: str, modo: str, trabajadores: int | None,
-                completados: int, solicitados: int) -> None:
+                completados: int, solicitados: int, pids: dict[int, int] | None = None) -> None:
         self.barra["value"] = 100.0 * completados / solicitados if solicitados else 0
         trab = "no aplica" if trabajadores is None else str(trabajadores)
-        self.texto.set(f"Estado: {estado} | modo: {modo} | trabajadores: {trab} | "
-                       f"días: {completados} / {solicitados}")
+        texto = (f"Estado: {estado} | modo: {modo} | trabajadores: {trab}\n"
+                 f"Días: {completados} / {solicitados}")
+        if pids:
+            texto += "\nPIDs: " + ", ".join(f"T{i}={pid}" for i, pid in sorted(pids.items()))
+        self.texto.set(texto)
 
 
 class PanelResultados(ttk.LabelFrame):
@@ -189,6 +194,51 @@ class TablaEjecuciones(ttk.LabelFrame):
             "-" if r.segundos is None else f"{r.segundos:.3f}"))
 
 
+def clave_equivalencia(r: ResumenEjecucion) -> tuple:
+    """Ejecuciones con la misma clave producen los mismos resultados."""
+    return (r.parametros.dias, r.parametros.semilla, r.probabilidad, r.demora)
+
+
+class PanelComparacion(ttk.LabelFrame):
+    """Compara el último secuencial y el último multiproceso completos y equivalentes.
+
+    Solo se usan ejecuciones completadas: las canceladas o fallidas no sirven
+    para calcular aceleramiento.
+    """
+
+    def __init__(self, padre: tk.Misc) -> None:
+        super().__init__(padre, text="Comparación secuencial vs. multiproceso", padding=8)
+        self.texto = tk.StringVar(value="Ejecute ambos modos con la misma configuración "
+                                        "(días, semilla, probabilidad y demora).")
+        ttk.Label(self, textvariable=self.texto, justify="left").grid(sticky="w")
+
+    def actualizar(self, historial: list[ResumenEjecucion]) -> None:
+        completas = [r for r in historial if r.completa]
+        if not completas:
+            return
+        ultimo = completas[-1]
+        clave = clave_equivalencia(ultimo)
+        sec = next((r for r in reversed(completas)
+                    if r.modo == "secuencial" and clave_equivalencia(r) == clave), None)
+        par = next((r for r in reversed(completas)
+                    if r.modo == "multiproceso" and clave_equivalencia(r) == clave), None)
+        if sec is None or par is None:
+            falta = "secuencial" if sec is None else "multiproceso"
+            self.texto.set(f"Falta una ejecución {falta} completa con días={clave[0]}, "
+                           f"semilla={clave[1]}, probabilidad={clave[2]}, demora={clave[3]}.")
+            return
+        ts, tp, p = sec.segundos, par.segundos, par.trabajadores
+        s = ts / tp
+        iguales = sec.acumulador.como_tupla() == par.acumulador.como_tupla()
+        self.texto.set(
+            f"N = {clave[0]} días | semilla {clave[1]}\n"
+            f"Secuencial: Ts = {ts:.3f} s  ({clave[0] / ts:,.0f} días/s)\n"
+            f"Multiproceso ({p} trabajadores, lote {par.parametros.tamano_lote}): "
+            f"Tp = {tp:.3f} s  ({clave[0] / tp:,.0f} días/s)\n"
+            f"Aceleramiento S = Ts/Tp = {s:.3f} | Eficiencia E = S/p = {s / p:.3f}\n"
+            f"Resultados idénticos: {'sí' if iguales else 'NO'}")
+
+
 # --------------------------------------------------------------------------
 # Ventana principal
 # --------------------------------------------------------------------------
@@ -201,6 +251,8 @@ class AplicacionDistribucion:
         self.caso: ConfiguracionCaso | None = None
         self._ejecutor = None
         self._id_after: str | None = None
+        self._cerrando = False
+        self._limite_cierre = 0.0
         self.historial: list[ResumenEjecucion] = []
 
         raiz.title("Distribución urbana – simulación Monte Carlo")
@@ -245,6 +297,8 @@ class AplicacionDistribucion:
         self.resultados.grid(row=1, column=1, sticky="nsew")
         self.ejecuciones = TablaEjecuciones(marco)
         self.ejecuciones.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(8, 0))
+        self.comparacion = PanelComparacion(marco)
+        self.comparacion.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(8, 0))
         marco.columnconfigure(1, weight=1)
         marco.rowconfigure(1, weight=1)
 
@@ -314,27 +368,67 @@ class AplicacionDistribucion:
 
     # -- ejecución multiproceso ---------------------------------------------
     def _ejecutar_multiproceso(self) -> None:
-        messagebox.showinfo("Multiproceso", "La integración multiproceso aún no está disponible.",
-                            parent=self.raiz)
+        preparado = self._preparar(usa_trabajadores=True)
+        if preparado is None:
+            return
+        caso, parametros = preparado
+        self._caso_en_curso = caso
+        coordinador = CoordinadorMultiproceso(caso, parametros)
+        self._ejecutor = coordinador
+        self._bloquear(True)
+        try:
+            coordinador.iniciar()          # crea procesos y despacha los primeros lotes
+        except Exception as exc:           # p. ej. el SO no permite crear procesos
+            if coordinador.estado is not EstadoEjecucion.PREPARADA:
+                coordinador.cerrar(LIMITE_CIERRE_S)
+            self._ejecutor = None
+            self._bloquear(False)
+            messagebox.showerror("No se pudo iniciar", f"Error al crear los trabajadores:\n{exc}",
+                                 parent=self.raiz)
+            return
+        self._mostrar_progreso()
+        self._id_after = self.raiz.after(INTERVALO_MS, self._sondear_multiproceso)
+
+    def _sondear_multiproceso(self) -> None:
+        """Lee los mensajes disponibles sin bloquear y vuelve a programarse."""
+        self._id_after = None
+        coordinador = self._ejecutor
+        terminado = coordinador.sondear()
+        if not terminado and self._cerrando and time.perf_counter() > self._limite_cierre:
+            coordinador.cerrar(limite_s=0)   # último recurso: join con límite y terminate()
+            terminado = True
+        self._mostrar_progreso()
+        if terminado:
+            self._al_terminar()
+        else:
+            self._id_after = self.raiz.after(INTERVALO_MS, self._sondear_multiproceso)
 
     # -- control común --------------------------------------------------------
     def _cancelar(self) -> None:
         if self._ejecutor is not None and not self._ejecutor.terminado:
             self._ejecutor.cancelar()
+            self.boton_cancelar.configure(state="disabled")
             self._mostrar_progreso()
 
     def _mostrar_progreso(self) -> None:
         e = self._ejecutor
-        trabajadores = None if e.modo == "secuencial" else e.parametros.trabajadores
-        self.progreso.mostrar(e.estado.value, e.modo, trabajadores,
-                              e.dias_completados, e.parametros.dias)
+        multiproceso = e.modo == "multiproceso"
+        estado = "cerrando la aplicación…" if self._cerrando else e.estado.value
+        self.progreso.mostrar(estado, e.modo,
+                              e.parametros.trabajadores if multiproceso else None,
+                              e.dias_completados, e.parametros.dias,
+                              e.pids if multiproceso else None)
 
     def _al_terminar(self) -> None:
         resumen = self._ejecutor.resumen()
+        self._ejecutor = None
+        if self._cerrando:
+            self.raiz.destroy()
+            return
         self.historial.append(resumen)
         self.resultados.mostrar(resumen, self._caso_en_curso)
         self.ejecuciones.agregar(resumen)
-        self._ejecutor = None
+        self.comparacion.actualizar(self.historial)
         self._bloquear(False)
         if resumen.estado is EstadoEjecucion.FALLIDA:
             messagebox.showerror("Ejecución fallida", "\n\n".join(resumen.errores) or
@@ -348,8 +442,25 @@ class AplicacionDistribucion:
         self.boton_cancelar.configure(state="normal" if ejecutando else "disabled")
 
     def _al_cerrar(self) -> None:
-        if self._ejecutor is not None and not self._ejecutor.terminado:
-            self._ejecutor.cancelar()
+        """Cierre de la ventana.
+
+        Con trabajadores activos no se destruye la ventana de inmediato: se
+        cancela, se siguen drenando resultados con ``after()`` hasta que todos
+        confirman su salida y se hace ``join()``; luego se destruye la ventana.
+        """
+        if self._cerrando:
+            return
+        e = self._ejecutor
+        if e is not None and e.modo == "multiproceso" and not e.terminado:
+            self._cerrando = True
+            self._limite_cierre = time.perf_counter() + LIMITE_CIERRE_S
+            e.cancelar()
+            self._bloquear(True)
+            self.boton_cancelar.configure(state="disabled")
+            self._mostrar_progreso()
+            return                           # _sondear_multiproceso destruirá la ventana
+        if e is not None and not e.terminado:
+            e.cancelar()                     # secuencial: se detiene en el acto
         if self._id_after is not None:
             self.raiz.after_cancel(self._id_after)
         self.raiz.destroy()
