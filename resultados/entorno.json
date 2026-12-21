@@ -1,0 +1,13 @@
+{
+  "fecha": "2026-12-19T23:30:10",
+  "sistema_operativo": "Windows-11-10.0.26300-SP0",
+  "cpu": "AMD Ryzen 7 5800HS with Radeon Graphics",
+  "nucleos_fisicos": 8,
+  "nucleos_logicos": 16,
+  "ram_gb": 15.4,
+  "python": "3.13.17",
+  "tkinter": "8.6",
+  "metodo_inicio": "spawn",
+  "medicion": "aplicación con GUI",
+  "intervalo_progreso_ms": 50
+}

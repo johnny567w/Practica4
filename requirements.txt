@@ -1,2 +1,4 @@
 # Probado con Python 3.13 (tkinter 8.6 incluido en la instalación estándar).
 # La simulación, el multiproceso y la GUI solo usan la biblioteca estándar.
+# matplotlib solo se usa en experimentos.py para las gráficas.
+matplotlib==3.11.2
